@@ -318,20 +318,28 @@ def test_load_model_layers_matches_full_model():
 
 
 @pytest.mark.smoke
-def test_load_model_layers_local_vendor_quant_index(tmp_path):
-    """Local quantized index resolves tensors without model.safetensors.index.json."""
+@pytest.mark.parametrize(
+    "index_filename",
+    [
+        "quant_model_weights.safetensors.index.json",
+        "custom.safetensors.index.json",
+    ],
+)
+def test_load_model_layers_local_glob_index(tmp_path, index_filename):
+    """Non-standard *.safetensors.index.json resolves tensors selectively."""
     embed = torch.arange(6, dtype=torch.float32).reshape(2, 3)
     head = torch.ones(2, 3, dtype=torch.float32) * 2.5
     shard_0 = "quant_model_weights-00001-of-00002.safetensors"
     shard_1 = "quant_model_weights-00002-of-00002.safetensors"
     save_file({"model.embed_tokens.weight": embed}, str(tmp_path / shard_0))
     save_file({"lm_head.weight": head}, str(tmp_path / shard_1))
-    (tmp_path / "quant_model_weights.safetensors.index.json").write_text(
+    (tmp_path / index_filename).write_text(
         json.dumps(
             {
                 "weight_map": {
                     "model.embed_tokens.weight": shard_0,
                     "lm_head.weight": shard_1,
+                    "unused.weight": "unopened-shard.safetensors",
                 }
             }
         ),
@@ -344,6 +352,7 @@ def test_load_model_layers_local_vendor_quant_index(tmp_path):
     assert set(list_checkpoint_keys(tmp_path)) == {
         "model.embed_tokens.weight",
         "lm_head.weight",
+        "unused.weight",
     }
 
 
@@ -382,25 +391,145 @@ def test_load_model_layers_prefers_standard_index_over_vendor_index(tmp_path):
 
 
 @pytest.mark.smoke
-def test_load_model_layers_skips_invalid_vendor_index(tmp_path):
-    """Invalid vendor index JSON falls back to single file or FileNotFoundError."""
+def test_load_model_layers_prefers_standard_single_over_vendor_index(tmp_path):
+    """Standard model.safetensors outranks non-standard *.safetensors.index.json."""
+    std_tensor = torch.full((2, 2), 3.0)
+    vendor_tensor = torch.full((2, 2), 9.0)
+    save_file(
+        {"model.embed_tokens.weight": std_tensor},
+        str(tmp_path / "model.safetensors"),
+    )
+    save_file(
+        {"model.embed_tokens.weight": vendor_tensor},
+        str(tmp_path / "vendor.safetensors"),
+    )
     (tmp_path / "quant_model_weights.safetensors.index.json").write_text(
-        "{not valid json",
+        json.dumps(
+            {
+                "weight_map": {
+                    "model.embed_tokens.weight": "vendor.safetensors",
+                    "vendor_only.weight": "vendor.safetensors",
+                }
+            }
+        ),
         encoding="utf-8",
     )
+
+    loaded = load_model_layers(["embed_tokens.weight"], str(tmp_path))
+    assert torch.equal(loaded["embed_tokens.weight"], std_tensor)
+    assert list_checkpoint_keys(tmp_path) == ["model.embed_tokens.weight"]
+
+
+@pytest.mark.smoke
+def test_load_model_layers_local_safetensors_glob_fallback(tmp_path):
+    """Unindexed custom-named and multi-file *.safetensors resolve via glob."""
+    single_dir = tmp_path / "single"
+    single_dir.mkdir()
+    single_embed = torch.full((2, 2), 7.0)
+    save_file(
+        {"model.embed_tokens.weight": single_embed},
+        str(single_dir / "weights.safetensors"),
+    )
+    loaded_single = load_model_layers(["embed_tokens.weight"], str(single_dir))
+    assert torch.equal(loaded_single["embed_tokens.weight"], single_embed)
+    assert list_checkpoint_keys(single_dir) == ["model.embed_tokens.weight"]
+
+    sharded_dir = tmp_path / "sharded"
+    sharded_dir.mkdir()
+    embed = torch.arange(6, dtype=torch.float32).reshape(2, 3)
+    head = torch.full((2, 3), 8.0)
+    save_file(
+        {"model.embed_tokens.weight": embed},
+        str(sharded_dir / "weights-00001-of-00002.safetensors"),
+    )
+    save_file(
+        {"lm_head.weight": head},
+        str(sharded_dir / "weights-00002-of-00002.safetensors"),
+    )
+    loaded_sharded = load_model_layers(
+        ["embed_tokens.weight", "lm_head.weight"], str(sharded_dir)
+    )
+    assert torch.equal(loaded_sharded["embed_tokens.weight"], embed)
+    assert torch.equal(loaded_sharded["lm_head.weight"], head)
+    assert list_checkpoint_keys(sharded_dir) == [
+        "model.embed_tokens.weight",
+        "lm_head.weight",
+    ]
+
+
+@pytest.mark.smoke
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"{not valid json",
+        b"\xff\xfe\x00\x00",
+        json.dumps({"weight_map": {}}).encode("utf-8"),
+    ],
+)
+def test_load_model_layers_skips_invalid_glob_index(tmp_path, payload):
+    """Invalid or non-UTF-8 *.safetensors.index.json falls back cleanly."""
+    (tmp_path / "a_broken.safetensors.index.json").write_bytes(payload)
     with pytest.raises(FileNotFoundError):
         load_model_layers(["embed_tokens.weight"], str(tmp_path))
     with pytest.raises(FileNotFoundError):
         list_checkpoint_keys(tmp_path)
 
-    single_tensor = torch.full((2, 2), 4.0)
+    fallback_tensor = torch.full((2, 2), 4.0)
     save_file(
-        {"model.embed_tokens.weight": single_tensor},
-        str(tmp_path / "model.safetensors"),
+        {"model.embed_tokens.weight": fallback_tensor},
+        str(tmp_path / "weights.safetensors"),
     )
     loaded = load_model_layers(["embed_tokens.weight"], str(tmp_path))
-    assert torch.equal(loaded["embed_tokens.weight"], single_tensor)
+    assert torch.equal(loaded["embed_tokens.weight"], fallback_tensor)
     assert list_checkpoint_keys(tmp_path) == ["model.embed_tokens.weight"]
+
+    valid_idx_tensor = torch.full((2, 2), 5.0)
+    save_file(
+        {"model.embed_tokens.weight": valid_idx_tensor},
+        str(tmp_path / "indexed.safetensors"),
+    )
+    (tmp_path / "b_valid.safetensors.index.json").write_text(
+        json.dumps(
+            {"weight_map": {"model.embed_tokens.weight": "indexed.safetensors"}}
+        ),
+        encoding="utf-8",
+    )
+    loaded_from_valid_idx = load_model_layers(["embed_tokens.weight"], str(tmp_path))
+    assert torch.equal(loaded_from_valid_idx["embed_tokens.weight"], valid_idx_tensor)
+    assert list_checkpoint_keys(tmp_path) == ["model.embed_tokens.weight"]
+
+
+@pytest.mark.smoke
+def test_load_model_layers_rejects_out_of_dir_index_shard(tmp_path):
+    """Globbed index referencing shards outside checkpoint_dir is ignored."""
+    outside = tmp_path / "outside.safetensors"
+    save_file({"model.embed_tokens.weight": torch.full((2, 2), 1.0)}, str(outside))
+    ckpt_dir = tmp_path / "ckpt"
+    ckpt_dir.mkdir()
+    (ckpt_dir / "a_rel_escape.safetensors.index.json").write_text(
+        json.dumps(
+            {"weight_map": {"model.embed_tokens.weight": "../outside.safetensors"}}
+        ),
+        encoding="utf-8",
+    )
+    (ckpt_dir / "b_abs_escape.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"model.embed_tokens.weight": str(outside)}}),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(FileNotFoundError):
+        load_model_layers(["embed_tokens.weight"], str(ckpt_dir))
+    with pytest.raises(FileNotFoundError):
+        list_checkpoint_keys(ckpt_dir)
+
+    local_tensor = torch.full((2, 2), 6.0)
+    save_file(
+        {"model.embed_tokens.weight": local_tensor},
+        str(ckpt_dir / "local.safetensors"),
+    )
+    loaded = load_model_layers(["embed_tokens.weight"], str(ckpt_dir))
+    assert torch.equal(loaded["embed_tokens.weight"], local_tensor)
+    assert list_checkpoint_keys(ckpt_dir) == ["model.embed_tokens.weight"]
 
 
 @pytest.mark.smoke
@@ -431,24 +560,3 @@ def test_load_model_layers_hub_repo_does_not_probe_vendor_index(tmp_path):
         "model.safetensors",
         "model.safetensors",
     ]
-
-
-@pytest.mark.smoke
-def test_load_model_layers_skips_non_utf8_vendor_index(tmp_path):
-    """Non-UTF-8 vendor index bytes fall back to single file or FileNotFoundError."""
-    (tmp_path / "quant_model_weights.safetensors.index.json").write_bytes(
-        b"\xff\xfe\x00\x00"
-    )
-    with pytest.raises(FileNotFoundError):
-        load_model_layers(["embed_tokens.weight"], str(tmp_path))
-    with pytest.raises(FileNotFoundError):
-        list_checkpoint_keys(tmp_path)
-
-    single_tensor = torch.full((2, 2), 6.0)
-    save_file(
-        {"model.embed_tokens.weight": single_tensor},
-        str(tmp_path / "model.safetensors"),
-    )
-    loaded = load_model_layers(["embed_tokens.weight"], str(tmp_path))
-    assert torch.equal(loaded["embed_tokens.weight"], single_tensor)
-    assert list_checkpoint_keys(tmp_path) == ["model.embed_tokens.weight"]
